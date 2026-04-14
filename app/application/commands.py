@@ -112,9 +112,12 @@ async def upsert_member(
             existing.ssn_sha256 = ssn_sha256
             existing.ssn_ciphertext = ssn_ciphertext
         existing.address = cmd.address if cmd.address is not None else existing.address
-        existing.version += 1
         existing.updated_at = now_utc()
+        # Optimistic UPDATE: repo matches on current `existing.version` and
+        # bumps the stored version server-side. Do NOT pre-bump `existing.version`
+        # here — that would make the WHERE clause miss and raise 412.
         await repo.update(existing)
+        existing.version += 1  # reflect the bump locally for the returned aggregate
         m = existing
 
     await _emit_member_upserted(s, m)

@@ -6,7 +6,8 @@ from uuid import UUID
 
 from eligibility_common.db import session_scope
 from eligibility_common.errors import Codes, NotFoundError
-from fastapi import APIRouter, Query
+from eligibility_common.errors import AuthzError
+from fastapi import APIRouter, Header, Query
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.application.commands import add_dependent, upsert_member
@@ -109,11 +110,23 @@ async def post_member(body: MemberIn) -> MemberOut:
 
 
 @router.get("/members/{member_id}", response_model=MemberOut)
-async def get_member(member_id: UUID) -> MemberOut:
-    async with session_scope() as s:
+async def get_member(
+    member_id: UUID,
+    x_tenant_id: UUID | None = Header(default=None, alias="X-Tenant-Id"),
+) -> MemberOut:
+    """Look up a member by id. Enforces tenant isolation: the caller's tenant
+    (from ``X-Tenant-Id``) must match the stored ``tenant_id`` on the row.
+    Postgres RLS is the belt-and-braces backup — this check shortcircuits the
+    DB trip for cross-tenant attempts."""
+    if x_tenant_id is None:
+        raise AuthzError("TENANT_REQUIRED", "X-Tenant-Id header is required")
+    async with session_scope(tenant_id=str(x_tenant_id)) as s:
         repo = MemberRepo(s)
         m = await repo.find_by_id(member_id)
         if m is None:
+            raise NotFoundError(Codes.MEMBER_NOT_FOUND, f"Member {member_id} not found")
+        if str(m.tenant_id) != str(x_tenant_id):
+            # Treat cross-tenant reads as not-found to avoid leaking existence.
             raise NotFoundError(Codes.MEMBER_NOT_FOUND, f"Member {member_id} not found")
         return _to_out(m)
 

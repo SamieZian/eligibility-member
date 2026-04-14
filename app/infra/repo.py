@@ -1,12 +1,10 @@
 """Repository — the only place that touches the DB for Member + Dependent."""
 from __future__ import annotations
 
-import json
-from datetime import date, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import text
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.member import (
@@ -16,6 +14,8 @@ from app.domain.member import (
     new_id,
     now_utc,
 )
+from app.infra.models import Dependent as DependentORM
+from app.infra.models import Member as MemberORM
 
 
 class MemberRepo:
@@ -23,147 +23,95 @@ class MemberRepo:
         self.s = session
 
     async def find_by_card(self, tenant_id: UUID, card_number: str) -> Member | None:
-        row = (
-            await self.s.execute(
-                text(
-                    """
-                    SELECT id, tenant_id, employer_id, payer_member_id, card_number,
-                           first_name, last_name, dob, gender, ssn_last4, ssn_sha256,
-                           ssn_ciphertext, address, version, created_at, updated_at
-                    FROM members
-                    WHERE tenant_id = :t AND card_number = :c
-                    LIMIT 1
-                    """
-                ),
-                {"t": str(tenant_id), "c": card_number},
-            )
-        ).first()
+        stmt = (
+            select(MemberORM)
+            .where(MemberORM.tenant_id == tenant_id, MemberORM.card_number == card_number)
+            .limit(1)
+        )
+        row = (await self.s.execute(stmt)).scalar_one_or_none()
         return _row_to_member(row) if row else None
 
     async def find_by_id(self, member_id: UUID) -> Member | None:
-        row = (
-            await self.s.execute(
-                text(
-                    """
-                    SELECT id, tenant_id, employer_id, payer_member_id, card_number,
-                           first_name, last_name, dob, gender, ssn_last4, ssn_sha256,
-                           ssn_ciphertext, address, version, created_at, updated_at
-                    FROM members
-                    WHERE id = :id
-                    LIMIT 1
-                    """
-                ),
-                {"id": str(member_id)},
-            )
-        ).first()
+        stmt = select(MemberORM).where(MemberORM.id == member_id).limit(1)
+        row = (await self.s.execute(stmt)).scalar_one_or_none()
         return _row_to_member(row) if row else None
 
     async def insert(self, m: Member) -> None:
-        await self.s.execute(
-            text(
-                """
-                INSERT INTO members
-                  (id, tenant_id, employer_id, payer_member_id, card_number,
-                   first_name, last_name, dob, gender, ssn_last4, ssn_sha256,
-                   ssn_ciphertext, address, version, created_at, updated_at)
-                VALUES
-                  (:id, :t, :e, :pmi, :cn, :fn, :ln, :dob, :gn, :s4, :sh,
-                   :sc, CAST(:addr AS JSONB), :v, :cr, :up)
-                """
-            ),
-            {
-                "id": str(m.id),
-                "t": str(m.tenant_id),
-                "e": str(m.employer_id),
-                "pmi": m.payer_member_id,
-                "cn": m.card_number,
-                "fn": m.first_name,
-                "ln": m.last_name,
-                "dob": m.dob,
-                "gn": m.gender,
-                "s4": m.ssn_last4,
-                "sh": m.ssn_sha256,
-                "sc": m.ssn_ciphertext,
-                "addr": json.dumps(m.address) if m.address is not None else None,
-                "v": m.version,
-                "cr": m.created_at or now_utc(),
-                "up": m.updated_at or now_utc(),
-            },
+        orm = MemberORM(
+            id=m.id,
+            tenant_id=m.tenant_id,
+            employer_id=m.employer_id,
+            payer_member_id=m.payer_member_id,
+            card_number=m.card_number,
+            first_name=m.first_name,
+            last_name=m.last_name,
+            dob=m.dob,
+            gender=m.gender,
+            ssn_last4=m.ssn_last4,
+            ssn_sha256=m.ssn_sha256,
+            ssn_ciphertext=m.ssn_ciphertext,
+            address=m.address,
+            version=m.version,
+            created_at=m.created_at or now_utc(),
+            updated_at=m.updated_at or now_utc(),
         )
+        self.s.add(orm)
+        await self.s.flush()
 
     async def update(self, m: Member) -> None:
-        await self.s.execute(
-            text(
-                """
-                UPDATE members SET
-                  employer_id = :e,
-                  payer_member_id = :pmi,
-                  card_number = :cn,
-                  first_name = :fn,
-                  last_name = :ln,
-                  dob = :dob,
-                  gender = :gn,
-                  ssn_last4 = :s4,
-                  ssn_sha256 = :sh,
-                  ssn_ciphertext = :sc,
-                  address = CAST(:addr AS JSONB),
-                  version = version + 1,
-                  updated_at = :up
-                WHERE id = :id
-                """
-            ),
-            {
-                "id": str(m.id),
-                "e": str(m.employer_id),
-                "pmi": m.payer_member_id,
-                "cn": m.card_number,
-                "fn": m.first_name,
-                "ln": m.last_name,
-                "dob": m.dob,
-                "gn": m.gender,
-                "s4": m.ssn_last4,
-                "sh": m.ssn_sha256,
-                "sc": m.ssn_ciphertext,
-                "addr": json.dumps(m.address) if m.address is not None else None,
-                "up": now_utc(),
-            },
+        """Optimistic UPDATE — requires ``version`` to match the row's current
+        version. If another writer bumped ``version`` in between, 0 rows are
+        affected and we raise :class:`ConflictError` (HTTP 412). The caller
+        is expected to re-fetch and retry (or surface the conflict to the UI).
+        """
+        from eligibility_common.errors import ConflictError
+
+        stmt = (
+            update(MemberORM)
+            .where(MemberORM.id == m.id, MemberORM.version == m.version)
+            .values(
+                employer_id=m.employer_id,
+                payer_member_id=m.payer_member_id,
+                card_number=m.card_number,
+                first_name=m.first_name,
+                last_name=m.last_name,
+                dob=m.dob,
+                gender=m.gender,
+                ssn_last4=m.ssn_last4,
+                ssn_sha256=m.ssn_sha256,
+                ssn_ciphertext=m.ssn_ciphertext,
+                address=m.address,
+                version=MemberORM.version + 1,
+                updated_at=now_utc(),
+            )
         )
+        result = await self.s.execute(stmt)
+        if result.rowcount == 0:
+            raise ConflictError(
+                "MEMBER_VERSION_CONFLICT",
+                f"Member {m.id} was modified by another writer; re-fetch and retry",
+            )
 
     async def insert_dependent(self, d: Dependent) -> None:
-        await self.s.execute(
-            text(
-                """
-                INSERT INTO dependents
-                  (id, member_id, relationship, first_name, last_name, dob, gender)
-                VALUES
-                  (:id, :m, :rel, :fn, :ln, :dob, :gn)
-                """
-            ),
-            {
-                "id": str(d.id),
-                "m": str(d.member_id),
-                "rel": d.relationship.value,
-                "fn": d.first_name,
-                "ln": d.last_name,
-                "dob": d.dob,
-                "gn": d.gender,
-            },
+        orm = DependentORM(
+            id=d.id,
+            member_id=d.member_id,
+            relationship=d.relationship.value,
+            first_name=d.first_name,
+            last_name=d.last_name,
+            dob=d.dob,
+            gender=d.gender,
         )
+        self.s.add(orm)
+        await self.s.flush()
 
     async def list_dependents(self, member_id: UUID) -> list[Dependent]:
-        rows = (
-            await self.s.execute(
-                text(
-                    """
-                    SELECT id, member_id, relationship, first_name, last_name, dob, gender
-                    FROM dependents
-                    WHERE member_id = :m
-                    ORDER BY dob ASC
-                    """
-                ),
-                {"m": str(member_id)},
-            )
-        ).all()
+        stmt = (
+            select(DependentORM)
+            .where(DependentORM.member_id == member_id)
+            .order_by(DependentORM.dob.asc())
+        )
+        rows = (await self.s.execute(stmt)).scalars().all()
         return [
             Dependent(
                 id=r.id,
