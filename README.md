@@ -114,12 +114,78 @@ See `app/interfaces/api.py` for the route list. Standard endpoints:
 - `GET /livez` → liveness probe
 - `GET /readyz` → readiness probe (checks deps reachable)
 
+## Testing via curl
+
+Service listens on port **8002** (or the standalone port you bind it to).
+
+```bash
+BASE=http://localhost:8002
+T=11111111-1111-1111-1111-111111111111
+EMP=22222222-2222-2222-2222-222222222222
+```
+
+**Upsert a member** (by `card_number`)
+
+```bash
+curl -s -X POST $BASE/members \
+  -H "Content-Type: application/json" -H "X-Tenant-Id: $T" \
+  -H "Idempotency-Key: $(uuidgen)" \
+  -d "{
+    \"tenant_id\": \"$T\",
+    \"employer_id\": \"$EMP\",
+    \"first_name\": \"PRIYA\",
+    \"last_name\": \"SHARMA\",
+    \"dob\": \"1990-02-15\",
+    \"card_number\": \"DEMO-0001\",
+    \"gender\": \"F\"
+  }" | jq .
+# → {"id": "...", "card_number": "DEMO-0001", ...}
+```
+
+**Look up by id** — `X-Tenant-Id` **required** (403 without, 404 on cross-tenant)
+
+```bash
+MID="paste-the-id-from-above"
+curl -s "$BASE/members/$MID" -H "X-Tenant-Id: $T" | jq .
+```
+
+**Look up by card number**
+
+```bash
+curl -s "$BASE/members?cardNumber=DEMO-0001&tenantId=$T" | jq .
+```
+
+**Tenant isolation proof**
+
+```bash
+# No tenant header → 403 TENANT_REQUIRED
+curl -s "$BASE/members/$MID" | jq .
+
+# Wrong tenant → 404 MEMBER_NOT_FOUND (existence hidden)
+curl -s "$BASE/members/$MID" -H "X-Tenant-Id: 99999999-9999-9999-9999-999999999999" | jq .
+```
+
+**Optimistic lock** — the upsert re-uses the existing `version` on update. Two concurrent upserts with the same stale version → one returns 412 `MEMBER_VERSION_CONFLICT`. Caller must re-fetch and retry.
+
+**Add a dependent**
+
+```bash
+curl -s -X POST "$BASE/members/$MID/dependents" \
+  -H "Content-Type: application/json" -H "X-Tenant-Id: $T" \
+  -d '{
+    "relationship": "spouse",
+    "first_name": "RAHUL", "last_name": "SHARMA",
+    "dob": "1988-07-12", "gender": "M"
+  }' | jq .
+```
+
 ## Patterns used
 
 - Hexagonal architecture (domain / application / infra / interfaces)
 - Transactional outbox for at-least-once event delivery
-- Idempotent commands (each command's effect is repeatable)
-- Structured JSON logs with correlation ID propagation
+- Optimistic locking via `version` column (WHERE id AND version=?) — 412 on stale write
+- Envelope-encrypted SSN at rest (KMS master key wraps per-row DEK)
+- Structured JSON logs with correlation ID + automatic PHI scrubber
 - OpenTelemetry traces (BFF → service → DB)
 - Circuit breakers on outbound HTTP
 
